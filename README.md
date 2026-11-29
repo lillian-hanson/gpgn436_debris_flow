@@ -74,16 +74,38 @@ solver/                 NumPy-only solver, used by both the app and the verifica
 tests/
   test_verification.py  Ritter, Stoker, sloping Stoker with friction, uniform Voellmy flow, mass conservation
 verification/
-  known_solutions.ipynb   verification notebook with plots
+  known_solutions.ipynb   verification notebook with plots (executed, outputs saved)
+examples/
+  run_default.py        working example: the app's default scenario, run without the browser
 web/
   index.html, app.js, style.css   UI and plotting (main thread)
   worker.js             Web Worker: loads Pyodide 0.28.3 + NumPy, runs the solver
 .github/workflows/pages.yml       runs the tests, then deploys web/ + solver/ to GitHub Pages
+environment.yml, requirements.txt dependencies for the standalone simulation and notebook
+```
+
+## Dependencies
+
+| Where | Runtime | Packages |
+|---|---|---|
+| Browser app | Pyodide 0.28.3 (Python 3.13.2), loaded from the jsDelivr CDN; version pinned in [`web/worker.js`](web/worker.js) | NumPy 2.2.5 (bundled with Pyodide) |
+| Standalone simulation and tests | Python 3.12 | NumPy 2.5.4 |
+| Verification notebook | Python 3.12 | NumPy 2.5.4, SciPy 1.18.1, Matplotlib 3.11.2, JupyterLab 4.6.4, nbconvert 7.17.1, ipykernel 7.3.0 |
+
+The solver itself uses only NumPy, so the same `solver/` files run in the browser and on the desktop. Install the desktop environment with either:
+
+```bash
+conda env create -f environment.yml
+conda activate debris-flow
+```
+
+```bash
+pip install -r requirements.txt
 ```
 
 ## Running locally
 
-Requires Python 3 with NumPy. The notebook also uses SciPy, Matplotlib and Jupyter.
+All commands are run from the repository root unless stated otherwise.
 
 Run the verification tests:
 
@@ -105,9 +127,47 @@ rm -rf _site && mkdir _site && cp -r web/* _site/ && mkdir _site/solver && cp so
 
 The app loads Pyodide and NumPy (about 10 MB) from the jsDelivr CDN on first load, so it needs an internet connection.
 
+## Working example
+
+The app's default inputs, run with the standalone solver:
+
+```bash
+python examples/run_default.py
+```
+
+Expected output:
+
+```
+Inputs: V = 10,000 m^3, b = 20 m, theta_1 = 30 deg, phi = 20 deg, xi = 500 m/s^2
+Release block:            166.7 m long x 3 m deep
+Front stopped:            True, at t = 37.0 s
+Runout (front position):  431.4 m
+Peak front speed:         14.83 m/s
+Peak Froude number:       3.23
+Max deposit thickness:    7.5 m (approximate)
+Outflow through outlet:   0.0 %
+Mass balance error:       0.0e+00
+```
+
+In the browser, the same inputs (the default slider positions) show runout 431 m, peak front speed 14.8 m/s, peak Froude number 3.23, max deposit thickness ≈ 7.5 m, and 37 s with 0 % outflow. The mass-balance error is at round-off level: 0 on the desktop and about 2 × 10⁻¹⁶ in the browser, whose NumPy version differs.
+
+What the result shows: the debris accelerates down the 30° reach to about 15 m/s, stops on the 5° runout reach because the friction (tan 20° ≈ 0.36) exceeds the downslope pull there (tan 5° ≈ 0.09), and piles up just past the slope break into a deposit about 7.5 m thick, twice the release depth.
+
 ## Deployment
 
 Pushing to `main` triggers [`.github/workflows/pages.yml`](.github/workflows/pages.yml), which runs the verification tests and, if they pass, publishes `web/` plus a copy of `solver/` to GitHub Pages. All asset paths are relative, so the site works under the `/gpgn436_debris_flow/` prefix. One-time setup: repository Settings → Pages → Source = "GitHub Actions".
+
+## AI use
+
+This project was developed with **Claude Code**, Anthropic's AI coding agent (model Claude Opus 5.5), used from the terminal and the Claude desktop app.
+
+- **My role:** I defined the problem and the model in a project specification ([`CLAUDE.md`](CLAUDE.md)), committed before any code: the governing equations, the two-reach bed, the friction law, the verification requirements and the model limits. I made the design decisions during development, including Lax-Wendroff as the course method, the added Stoker and sloping-Stoker verification tests, material context as slider annotations instead of presets, and the 1×/5× side view. I supplied the RAMMS manual used for the friction ranges, and reviewed the results.
+- **The AI's role:** it wrote the solver, tests, verification notebook, web app, deployment workflow and documentation to that specification. It ran the verification suite and browser checks after each change, and reported problems it found. For example, it showed that pure Lax-Wendroff drives the depth negative at the slope break, which led to the flux limiter.
+- **Checking:** every solver change was checked against the verification suite (exact solutions and mass conservation), and the notebook outputs come from the committed code.
+
+## Acknowledgements and external code
+
+No external simulation code was used; the numerical method is implemented in [`solver/core.py`](solver/core.py). Libraries: NumPy (solver); SciPy, Matplotlib and Jupyter (verification notebook only); Pyodide (Python runtime in the browser, loaded from the jsDelivr CDN). The exact dam-break solutions follow SWASHES, the sloping-bed construction follows Mangeney et al. (2000), and the friction-parameter guidance comes from the RAMMS::DEBRISFLOW manual (references below).
 
 ## References
 
