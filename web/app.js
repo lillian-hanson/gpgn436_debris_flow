@@ -40,6 +40,17 @@ let frame = 0;         // index of the snapshot currently shown
 let hMaxSeen = 1;      // largest depth so far (m); fixes the vertical axes so they don't jump
 let playTimer = null;  // interval id while Play is running
 let drawQueued = false;  // true while a redraw is already scheduled for the next frame
+// Release limits from the solver (sent by the worker once Python has loaded). Until then
+// maxLength is null and the release line only shows the block size, with no warning.
+let limits = { h0: 3, maxLength: null };
+let running = false;         // true from clicking Run until the worker sends "done" or "error"
+let releaseTooLong = false;  // true while the sliders give a block longer than the upper reach
+
+// The single place that decides whether Run can be clicked: Python must be loaded, no run
+// in progress, and the release block must fit on the upper reach.
+function updateRunButton() {
+  $("run").disabled = limits.maxLength === null || running || releaseTooLong;
+}
 
 // ---------- inputs ----------
 // read all sliders as numbers: {volume, width, theta1, phi, xi}
@@ -52,8 +63,27 @@ function params() {
 function updateInputs() {
   for (const [k, spec] of Object.entries(INPUTS)) $(k + "-out").textContent = spec.fmt($(k).value);
   const p = params();
-  // Release length L0 = V / (b h0), h0 = 3 m (the solver checks the limit and reports errors)
-  $("release-info").textContent = `Release block: ${(p.volume / (p.width * 3)).toFixed(0)} m long × 3 m deep`;
+  // Release length L0 = V / (b h0)
+  const L0 = p.volume / (p.width * limits.h0);
+  const info = $("release-info");
+  // Warn as soon as the block would be longer than the upper reach, before any run.
+  // Same check and same rounding as the solver's error message (runout.run_runout).
+  const tooLong = limits.maxLength !== null && L0 > limits.maxLength;
+  info.classList.toggle("warn", tooLong);
+  // Run is disabled while the block does not fit
+  releaseTooLong = tooLong;
+  updateRunButton();
+  if (!tooLong) {
+    info.textContent = `Release block: ${L0.toFixed(0)} m long × ${limits.h0} m deep`;
+    return;
+  }
+  // largest volume that fits at this width (rounded down to 10 m³) and narrowest channel
+  // that fits this volume (rounded up to 0.1 m)
+  const maxVolume = Math.floor(limits.maxLength * p.width * limits.h0 / 10) * 10;
+  const minWidth = Math.ceil(p.volume / (limits.maxLength * limits.h0) * 10) / 10;
+  info.textContent = `Too much material: the release block would be ${L0.toFixed(0)} m long, ` +
+    `but the steep upper slope is only ${limits.maxLength.toFixed(0)} m. Lower the volume to ` +
+    `${maxVolume.toLocaleString()} m³ or less, or widen the channel to ${minWidth} m or more.`;
 }
 for (const k of Object.keys(INPUTS)) $(k).addEventListener("input", updateInputs);
 updateInputs();
@@ -67,7 +97,8 @@ $("run").addEventListener("click", () => {
   stopPlay();
   snaps = []; result = null; geometry = null; frame = 0; hMaxSeen = 1;
   clearMetrics();
-  $("run").disabled = true;
+  running = true;
+  updateRunButton();
   setStatus("Running…");
   worker.postMessage(params());
 });
@@ -77,7 +108,11 @@ $("run").addEventListener("click", () => {
 worker.onmessage = ({ data: msg }) => {
   if (msg.type === "status") setStatus(msg.text);
   else if (msg.type === "ready") {
-    $("run").disabled = false; $("run").textContent = "Run simulation";
+    // the solver's release limits: from now on the release line can warn
+    limits = { h0: msg.data.h0, maxLength: msg.data.max_release_length };
+    // re-check the sliders against the limits; this also enables Run if the block fits
+    updateInputs();
+    $("run").textContent = "Run simulation";
     setStatus("Ready. Set inputs and run.");
   } else if (msg.type === "geometry") geometry = msg.data;
   else if (msg.type === "snapshot") {
@@ -94,14 +129,17 @@ worker.onmessage = ({ data: msg }) => {
     const slider = $("time");
     slider.max = snaps.length - 1; slider.value = frame; slider.disabled = false;
     $("play").disabled = false;
-    $("run").disabled = false;
+    running = false;
+    updateRunButton();
     setStatus(result.stopped ? `Done: front stopped at t = ${result.t_final.toFixed(1)} s.`
                              : `Stopped at the time limit (${result.t_final.toFixed(0)} s); front still moving.`);
     queueDraw();
   } else if (msg.type === "error") {
-    // e.g. the solver's ValueError when the release block is longer than the upper reach
+    // Python failed to load, or the solver raised (with the slider check above, the
+    // release-too-long ValueError should no longer be reachable from the page)
     setStatus(msg.text, true);
-    $("run").disabled = false;
+    running = false;
+    updateRunButton();
     if ($("run").textContent === "Loading…") $("run").textContent = "Run simulation";
   }
 };
