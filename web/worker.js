@@ -3,7 +3,8 @@
 //
 // Messages to the main thread:
 //   {type: "status", text}                   loading progress
-//   {type: "ready"}                          Pyodide and the solver are loaded
+//   {type: "ready", data}                    Pyodide and the solver are loaded; data holds
+//                                            the release limits {h0, max_release_length}
 //   {type: "geometry", data}                 grid and bed profile for the current run
 //   {type: "snapshot", data}                 {t, h, u, front} every SNAP_DT of simulated time
 //   {type: "done", data}                     metrics and front history
@@ -44,6 +45,11 @@ def run(params_json, post):
             "outflow_fraction", "mass_error"]
     out = {k: (res[k].tolist() if hasattr(res[k], "tolist") else res[k]) for k in keys}
     post("done", json.dumps(out))
+
+def limits():
+    # the same release limits run_runout enforces, so the page can warn before a run
+    return json.dumps({"h0": runout.H0,
+                       "max_release_length": runout.S_BREAK - 0.5 * runout.BREAK_WIDTH})
 `;
 
 async function init() {
@@ -65,7 +71,7 @@ async function init() {
 }
 
 const ready = init().then(
-  (py) => { postMessage({ type: "ready" }); return py; },
+  (py) => { postMessage({ type: "ready", data: JSON.parse(py.globals.get("limits")()) }); return py; },
   (err) => { postMessage({ type: "error", text: String(err) }); throw err; }
 );
 
@@ -76,8 +82,10 @@ onmessage = async (event) => {
   try {
     pyodide.globals.get("run")(JSON.stringify(event.data), post);
   } catch (err) {
-    // Python exceptions (e.g. release block too long) arrive here; keep the last line.
+    // Python exceptions arrive here as a full traceback; the last line is "Type: message".
     const lines = String(err.message || err).trim().split("\n");
-    postMessage({ type: "error", text: lines[lines.length - 1] });
+    // ValueError is the expected input error (release block too long), written for the
+    // user, so drop the Python type name. Any other error is a bug: keep its type.
+    postMessage({ type: "error", text: lines[lines.length - 1].replace(/^ValueError: /, "") });
   }
 };

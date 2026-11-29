@@ -160,6 +160,9 @@ def run_runout(volume, width, theta1_deg, phi_deg, xi, n_cells=N_CELLS, on_snaps
         on_snapshot(t, h, u, s_front) is called every SNAP_DT (t in s, h in m, u in m/s,
         arrays of shape (N,)); the web worker uses it to stream results.
     Returns a dict with grid, bed geometry, front history and metrics.
+    Raises ValueError, with a plain-language message naming the largest volume and the
+        narrowest channel that would fit, if the release block (length V / (b H0)) is
+        longer than the upper reach.
     Known weakness: smearing at the front (where the limiter falls back to first-order
         Rusanov) moves the H_FRONT contour ahead of the true front,
         so runout is slightly overestimated and grid-dependent (refine n_cells to check).
@@ -189,10 +192,19 @@ def run_runout(volume, width, theta1_deg, phi_deg, xi, n_cells=N_CELLS, on_snaps
     # gets a proportional depth so the discrete volume equals V exactly.
     L0 = volume / (width * H0)
     # The block must fit on the upper reach, or part of it would start on the runout reach.
-    if L0 > S_BREAK - 0.5 * BREAK_WIDTH:
+    L_max = S_BREAK - 0.5 * BREAK_WIDTH
+    if L0 > L_max:
+        # Plain-language message for the app's status line. It gives the two ways out for
+        # the current settings: the largest volume that fits at this width
+        # (V = L_max * b * H0, rounded down to 10 m^3) and the narrowest channel that fits
+        # this volume (b = V / (L_max * H0), rounded up to 0.1 m).
+        max_volume = np.floor(L_max * width * H0 / 10.0) * 10.0
+        min_width = np.ceil(volume / (L_max * H0) * 10.0) / 10.0
         raise ValueError(
-            f"Release block is {L0:.0f} m long (V / (b h0)), longer than the upper reach "
-            f"({S_BREAK - 0.5 * BREAK_WIDTH:.0f} m). Reduce the volume or widen the channel.")
+            f"Too much material for this channel. Spread {H0:.0f} m deep across a "
+            f"{width:g} m wide channel, {volume:,.0f} m³ makes a {L0:,.0f} m long block, but "
+            f"the steep upper slope is only {L_max:.0f} m long. Lower the volume to "
+            f"{max_volume:,.0f} m³ or less, or widen the channel to {min_width:g} m or more.")
     # h = H0 in fully covered cells, H0 * (covered fraction) in the cell containing L0, 0 beyond
     h = H0 * np.clip((L0 - s_faces[:-1]) / dx, 0.0, 1.0)
     # released at rest: u = 0

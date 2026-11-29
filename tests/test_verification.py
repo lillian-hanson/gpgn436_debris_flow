@@ -245,9 +245,26 @@ def test_mass_conservation():
     assert abs(res["mass_error"]) < 1e-12
 
 
+def test_release_too_long_message():
+    """Input check, not a verification test: the error names fixes that actually work."""
+    # 30,000 m^3 in a 5 m channel: a 2,000 m block on a 340 m upper reach
+    try:
+        runout.run_runout(30000.0, 5.0, 30.0, 20.0, 500.0, n_cells=300)
+        raise AssertionError("expected a ValueError for a release block longer than the upper reach")
+    except ValueError as err:
+        msg = str(err)
+    print(f"  message: {msg}")
+    # largest volume at b = 5 m: floor(340 * 5 * 3 / 10) * 10 = 5,100; narrowest channel for
+    # 30,000 m^3: ceil(30000 / (340 * 3) * 10) / 10 = 29.5 m
+    assert "5,100 m³" in msg and "29.5 m" in msg and "2,000 m long" in msg
+    # both suggested fixes must run without the error
+    runout.run_runout(5100.0, 5.0, 30.0, 20.0, 500.0, n_cells=300)
+    runout.run_runout(30000.0, 29.5, 30.0, 20.0, 500.0, n_cells=300)
+
+
 if __name__ == "__main__":
     for test in (test_ritter, test_stoker, test_stoker_incline_coulomb, test_steady_voellmy,
-                 test_mass_conservation):
+                 test_mass_conservation, test_release_too_long_message):
         print(test.__name__)
         test()
     print("all verification tests passed")
