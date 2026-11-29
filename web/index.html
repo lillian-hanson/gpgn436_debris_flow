@@ -44,7 +44,7 @@
       <div class="tile"><span class="label">Runout (front position)</span><span class="value" id="m-runout">–</span></div>
       <div class="tile"><span class="label">Peak front speed</span><span class="value" id="m-speed">–</span></div>
       <div class="tile"><span class="label">Peak Froude number (flow body)</span><span class="value" id="m-froude">–</span></div>
-      <div class="tile"><span class="label">Max deposit thickness</span><span class="value" id="m-thick">–</span></div>
+      <div class="tile"><span class="label">Max deposit thickness (approx.)</span><span class="value" id="m-thick">–</span></div>
       <div class="tile"><span class="label">Mass balance error</span><span class="value" id="m-mass">–</span></div>
       <div class="tile"><span class="label">Simulated time / outflow</span><span class="value" id="m-time">–</span></div>
     </div>
@@ -87,12 +87,14 @@
       <li>Constant effective friction: no pore-pressure evolution and no entrainment.</li>
       <li>Single-phase mixture.</li>
       <li>The flux-limited Lax-Wendroff scheme drops to first order at the front, so the front is smeared, and runout shifts by a few metres with grid and stopping rule.</li>
+      <li>The peak deposit thickness is not grid-converged: the pile at the slope break still thickens by a few tenths of a metre each time the grid is refined, so it is shown as approximate. Runout converges to about a metre.</li>
       <li>φ and ξ trade off against each other, so matching one runout distance identifies neither.</li>
       <li>The φ and ξ ranges under the sliders are suggestions from RAMMS, a model with yield-stress and terrain-curvature terms this one lacks. They are a guide, not calibrated values for this model, and flow type is not a material property.</li>
       <li>The run stops when the front stops advancing; a thin film may still be draining down the upper reach.</li>
     </ul>
-    <p>Verification against the Ritter and Stoker dam-break solutions and steady Voellmy flow:
-      see <code>verification/ritter_dam_break.ipynb</code> in the repository.</p>
+    <p>Verification against the Ritter and Stoker dam-break solutions (flat bed, and on a slope with
+      Coulomb friction) and uniform Voellmy flow:
+      see <code>verification/known_solutions.ipynb</code> in the repository.</p>
     <p class="fixed">Friction ranges: RAMMS::DEBRISFLOW User Manual v1.8.0 (RAMMS AG / WSL SLF, July 2024),
       eq. 3.1 and §5.1, Table 5.3, p. 83. RAMMS writes the friction law as S = μN + ρgu²/ξ, the same
       convention used here. The manual calls these values "only suggestions, not fixed definitions."</p>

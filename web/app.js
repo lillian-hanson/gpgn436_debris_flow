@@ -1,9 +1,22 @@
 // Main thread: UI, plotting and playback only. All physics runs in worker.js (Pyodide);
 // every number shown here comes from the solver's output.
+//
+// Flow of a run:
+//   1. "Run simulation" posts the slider values to the worker.
+//   2. The worker replies with "geometry" (bed shape), then one "snapshot" every 0.5 s of
+//      simulated time (h, u and front position), then "done" with the metrics.
+//   3. Each snapshot is stored and drawn as it arrives, so the plots animate during the run.
+//   4. After "done", the time slider and Play button replay the stored snapshots.
+//
+// Plots are drawn by hand on <canvas> elements (no plotting library), so every pixel
+// mapping is visible in this file: see `axes` for the data -> pixel transforms.
 
+// shorthand for document.getElementById
 const $ = (id) => document.getElementById(id);
+// the solver runs in this background thread; the page never runs the time loop itself
 const worker = new Worker("worker.js");
 
+// slider ids and how their values are displayed next to the label
 const INPUTS = {
   volume: { fmt: (v) => `${(+v).toLocaleString()} m³` },
   width: { fmt: (v) => `${v} m` },
@@ -19,20 +32,23 @@ let exaggeration = 5;
 // solver's front threshold H_FRONT.
 const DRY_DEPTH = 0.01;
 
-let geometry = null;   // {s_faces, bed_x, bed_z, s_break, domain, h0}
-let snaps = [];        // [{t, h, u, front}]
+// state of the current run
+let geometry = null;   // {s_faces, bed_x, bed_z, s_break, domain, h0} from the worker
+let snaps = [];        // [{t, h, u, front}], one per 0.5 s of simulated time
 let result = null;     // metrics from the solver
-let frame = 0;
-let hMaxSeen = 1;
-let playTimer = null;
-let drawQueued = false;
+let frame = 0;         // index of the snapshot currently shown
+let hMaxSeen = 1;      // largest depth so far (m); fixes the vertical axes so they don't jump
+let playTimer = null;  // interval id while Play is running
+let drawQueued = false;  // true while a redraw is already scheduled for the next frame
 
 // ---------- inputs ----------
+// read all sliders as numbers: {volume, width, theta1, phi, xi}
 function params() {
   const p = {};
   for (const k of Object.keys(INPUTS)) p[k] = parseFloat($(k).value);
   return p;
 }
+// show each slider's value next to its label, and the release-block size it implies
 function updateInputs() {
   for (const [k, spec] of Object.entries(INPUTS)) $(k + "-out").textContent = spec.fmt($(k).value);
   const p = params();
@@ -41,10 +57,12 @@ function updateInputs() {
 }
 for (const k of Object.keys(INPUTS)) $(k).addEventListener("input", updateInputs);
 updateInputs();
+// 1x / 5x depth scale in the side view: only changes the drawing, never the solution
 for (const radio of document.querySelectorAll('input[name="exag"]')) {
   radio.addEventListener("change", (e) => { exaggeration = +e.target.value; queueDraw(); });
 }
 
+// Run: clear the previous run, then hand the inputs to the worker
 $("run").addEventListener("click", () => {
   stopPlay();
   snaps = []; result = null; geometry = null; frame = 0; hMaxSeen = 1;
@@ -55,6 +73,7 @@ $("run").addEventListener("click", () => {
 });
 
 // ---------- worker messages ----------
+// One handler for everything the worker sends (see the message list at the top of worker.js).
 worker.onmessage = ({ data: msg }) => {
   if (msg.type === "status") setStatus(msg.text);
   else if (msg.type === "ready") {
@@ -62,12 +81,14 @@ worker.onmessage = ({ data: msg }) => {
     setStatus("Ready. Set inputs and run.");
   } else if (msg.type === "geometry") geometry = msg.data;
   else if (msg.type === "snapshot") {
+    // store the snapshot and show it immediately (live animation during the run)
     snaps.push(msg.data);
     hMaxSeen = Math.max(hMaxSeen, ...msg.data.h);
     frame = snaps.length - 1;
     setStatus(`Running… t = ${msg.data.t.toFixed(1)} s, front at ${msg.data.front.toFixed(0)} m`);
     queueDraw();
   } else if (msg.type === "done") {
+    // run finished: show metrics and enable replay of the stored snapshots
     result = msg.data;
     showMetrics(result);
     const slider = $("time");
@@ -78,12 +99,14 @@ worker.onmessage = ({ data: msg }) => {
                              : `Stopped at the time limit (${result.t_final.toFixed(0)} s); front still moving.`);
     queueDraw();
   } else if (msg.type === "error") {
+    // e.g. the solver's ValueError when the release block is longer than the upper reach
     setStatus(msg.text, true);
     $("run").disabled = false;
     if ($("run").textContent === "Loading…") $("run").textContent = "Run simulation";
   }
 };
 
+// status line under the Run button; errors are shown in the warning colour
 function setStatus(text, isError = false) {
   $("status").textContent = text;
   $("status").classList.toggle("error", isError);
@@ -92,18 +115,26 @@ function setStatus(text, isError = false) {
 // ---------- metrics ----------
 const METRIC_IDS = ["m-runout", "m-speed", "m-froude", "m-thick", "m-mass", "m-time"];
 function clearMetrics() { for (const id of METRIC_IDS) $(id).textContent = "–"; }
+// Format the solver's metrics. The precision shown matches how well each one converges
+// under grid refinement, so the tiles never claim more digits than the model supports.
 function showMetrics(r) {
+  // a front at the outlet only means "at least the domain length"
   $("m-runout").textContent = r.runout >= geometry.domain
     ? `≥ ${geometry.domain} m (left domain)` : `${r.runout.toFixed(0)} m`;
   $("m-speed").textContent = `${r.peak_front_speed.toFixed(1)} m/s`;
   $("m-froude").textContent = r.peak_froude.toFixed(2);
-  $("m-thick").textContent = `${r.max_deposit_thickness.toFixed(2)} m`;
+  // one decimal, marked approximate: the peak thickness is not grid-converged
+  // (6.6 / 7.1 / 7.5 / 7.7 m at dx = 2 / 1 / 0.5 / 0.25 m for the default inputs)
+  $("m-thick").textContent = `≈ ${r.max_deposit_thickness.toFixed(1)} m`;
   $("m-mass").textContent = Math.abs(r.mass_error).toExponential(1);
   $("m-time").textContent = `${r.t_final.toFixed(0)} s · ${(100 * r.outflow_fraction).toFixed(0)}% out`;
 }
 
 // ---------- playback ----------
+// dragging the time slider shows that snapshot
 $("time").addEventListener("input", (e) => { stopPlay(); frame = +e.target.value; queueDraw(); });
+// Play / Pause: step through the snapshots every 50 ms, i.e. 0.5 s of simulated time per
+// 50 ms, so replay runs 10x faster than the flow
 $("play").addEventListener("click", () => {
   if (playTimer) return stopPlay();
   if (frame >= snaps.length - 1) frame = 0;
@@ -121,8 +152,11 @@ function stopPlay() {
 }
 
 // ---------- drawing helpers ----------
+// read a colour from the CSS variables, so the plots follow light / dark mode
 const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 
+// Size the canvas buffer to its on-screen size times the screen's pixel ratio (sharp lines
+// on high-resolution displays), clear it, and return the context and size in CSS pixels.
 function setupCanvas(canvas) {
   const dpr = window.devicePixelRatio || 1;
   const w = canvas.clientWidth, h = canvas.clientHeight;
@@ -136,6 +170,7 @@ function setupCanvas(canvas) {
   return { ctx, w, h };
 }
 
+// About `count` axis tick values between min and max, on steps of 1, 2 or 5 x 10^n.
 function niceTicks(min, max, count) {
   const span = max - min || 1;
   const step0 = span / count, mag = 10 ** Math.floor(Math.log10(step0));
@@ -147,7 +182,10 @@ function niceTicks(min, max, count) {
 
 // Axes with recessive grid; returns scale functions for the plot box.
 function axes(ctx, w, h, xr, yr, xlabel, ylabel) {
+  // margins (px) for tick labels and axis titles
   const m = { l: 48, r: 12, t: 8, b: 32 };
+  // linear data -> pixel maps: x range xr fills the plot width, y range yr its height
+  // (canvas y grows downward, so Y subtracts from the bottom edge)
   const X = (v) => m.l + (v - xr[0]) / (xr[1] - xr[0]) * (w - m.l - m.r);
   const Y = (v) => h - m.b - (v - yr[0]) / (yr[1] - yr[0]) * (h - m.t - m.b);
   ctx.strokeStyle = css("--grid"); ctx.lineWidth = 1; ctx.fillStyle = css("--text-muted");
@@ -168,15 +206,18 @@ function axes(ctx, w, h, xr, yr, xlabel, ylabel) {
   return { X, Y, m };
 }
 
+// cell centres from the N+1 interface positions (the solver's h is a cell average)
 const centres = (faces) => faces.slice(0, -1).map((v, i) => 0.5 * (v + faces[i + 1]));
 
 // ---------- plots ----------
+// Redraw at most once per screen frame, however many snapshots arrive in between.
 function queueDraw() {
   if (drawQueued) return;
   drawQueued = true;
   requestAnimationFrame(() => { drawQueued = false; drawAll(); });
 }
 
+// Draw all four plots for the current snapshot.
 function drawAll() {
   $("time-out").textContent = snaps.length ? `${snaps[frame].t.toFixed(1)} s` : "0.0 s";
   for (const id of ["side", "overhead", "deposit", "front"]) setupCanvas($(id));
@@ -184,10 +225,16 @@ function drawAll() {
   drawSide(); drawOverhead(); drawDeposit(); drawFront();
 }
 
+// Side view: the bed at its true shape (horizontal distance X, elevation Z from
+// runout.bed_profile), with the flow drawn on top as Z + exaggeration * h.
+// Note: h is depth normal to the bed but is drawn vertically, so on the 30 degree reach the
+// flow is drawn cos(30) ~ 13% too thin; on the 5 degree runout reach the error is < 0.4%.
 function drawSide() {
   const { ctx, w, h } = setupCanvas($("side"));
   const snap = snaps[frame];
+  // bed position at cell centres, where h is defined
   const xc = centres(geometry.bed_x), zc = centres(geometry.bed_z);
+  // vertical range: lowest bed point to the top of the release block at the largest depth seen
   const zmin = Math.min(...geometry.bed_z) - 5;
   const zmax = geometry.bed_z[0] + exaggeration * hMaxSeen + 5;
   const { X, Y } = axes(ctx, w, h, [0, geometry.bed_x.at(-1)], [zmin, zmax],
@@ -199,10 +246,12 @@ function drawSide() {
   ctx.lineTo(X(geometry.bed_x.at(-1)), Y(zmin)); ctx.closePath(); ctx.fill();
   // flow: bed + exaggerated depth
   ctx.fillStyle = css("--flow-fill"); ctx.strokeStyle = css("--flow"); ctx.lineWidth = 2;
+  // filled band: along the flow surface left to right, then back along the bed
   ctx.beginPath();
   xc.forEach((x, i) => ctx.lineTo(X(x), Y(zc[i] + exaggeration * snap.h[i])));
   for (let i = xc.length - 1; i >= 0; i--) ctx.lineTo(X(xc[i]), Y(zc[i]));
   ctx.closePath(); ctx.fill();
+  // surface outline, drawn only where h >= 1 cm so the thin smeared tail doesn't show
   ctx.beginPath();
   xc.forEach((x, i) => snap.h[i] >= DRY_DEPTH ? ctx.lineTo(X(x), Y(zc[i] + exaggeration * snap.h[i])) : ctx.moveTo(X(x), Y(zc[i])));
   ctx.stroke();
@@ -215,6 +264,8 @@ function drawSide() {
   ctx.fillText("slope break (s = 350 m)", X(geometry.bed_x[ib]) + 4, Y(geometry.bed_z[ib]) - 4);
 }
 
+// Overhead view: SCHEMATIC ONLY. The 1D solution h(s) is painted across a strip whose
+// height is proportional to the channel width b. There is no cross-channel physics.
 function drawOverhead() {
   const { ctx, w, h } = setupCanvas($("overhead"));
   const snap = snaps[frame];
@@ -243,8 +294,11 @@ function drawOverhead() {
   ctx.fillText(`distance along bed s (m) · darkest = ${hMaxSeen.toFixed(1)} m depth`, w - mr, 0);
 }
 
+// pixel scales of the last-drawn depth and front charts, kept for the hover tooltips
 let depositScale = null, frontScale = null;
 
+// Depth profile h(s) at the selected time, on fixed axes (0-600 m, 0 to the largest depth
+// seen) so runs can be compared. The vertical stretch is computed and printed in the caption.
 function drawDeposit() {
   const { ctx, w, h } = setupCanvas($("deposit"));
   const snap = snaps[frame], s = centres(geometry.s_faces);
@@ -259,6 +313,8 @@ function drawDeposit() {
   ctx.beginPath(); s.forEach((x, i) => ctx.lineTo(sc.X(x), sc.Y(snap.h[i]))); ctx.stroke();
 }
 
+// Front position s_front(t) from every snapshot (front = where h first drops below 1 cm,
+// see runout.front_position), with a marker at the selected time.
 function drawFront() {
   const { ctx, w, h } = setupCanvas($("front"));
   const tmax = Math.max(10, snaps.at(-1).t);
@@ -273,6 +329,7 @@ function drawFront() {
 }
 
 // ---------- hover tooltips ----------
+// Show a tooltip next to the mouse on a chart; `read` turns the mouse x (px) into text.
 function hover(canvasId, read) {
   const c = $(canvasId), tip = $("tooltip");
   c.addEventListener("mousemove", (e) => {
@@ -284,8 +341,10 @@ function hover(canvasId, read) {
   });
   c.addEventListener("mouseleave", () => { tip.hidden = true; });
 }
+// inverse of the chart's x map: pixel -> data value
 const invX = (sc, px, x0, x1) => x0 + (px - sc.X(x0)) / (sc.X(x1) - sc.X(x0)) * (x1 - x0);
 
+// depth chart: h and u in the cell under the mouse
 hover("deposit", (px) => {
   if (!depositScale) return null;
   const s = invX(depositScale, px, 0, geometry.domain);
@@ -293,6 +352,7 @@ hover("deposit", (px) => {
   if (i < 0 || i >= snaps[frame].h.length) return null;
   return `s = ${s.toFixed(0)} m · h = ${snaps[frame].h[i].toFixed(2)} m · u = ${snaps[frame].u[i].toFixed(2)} m/s`;
 });
+// front chart: the snapshot nearest in time to the mouse
 hover("front", (px) => {
   if (!frontScale) return null;
   const t = invX(frontScale, px, 0, Math.max(10, snaps.at(-1).t));
@@ -301,5 +361,6 @@ hover("front", (px) => {
   return `t = ${snaps[best].t.toFixed(1)} s · front at ${snaps[best].front.toFixed(1)} m`;
 });
 
+// redraw when the window size or the light / dark setting changes
 window.addEventListener("resize", queueDraw);
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", queueDraw);

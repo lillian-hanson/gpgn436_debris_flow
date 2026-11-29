@@ -43,16 +43,17 @@ Every function in [`solver/core.py`](solver/core.py) has a docstring stating the
 
 ## Verification
 
-The web app and the verification code import the same solver module ([`solver/`](solver/)); the scheme is never reimplemented for testing. The notebook [`verification/ritter_dam_break.ipynb`](verification/ritter_dam_break.ipynb) shows each test with plots and a pass/fail table, and [`tests/test_verification.py`](tests/test_verification.py) runs the same checks in CI before every deploy.
+The web app and the verification code import the same solver module ([`solver/`](solver/)); the scheme is never reimplemented for testing. The notebook [`verification/known_solutions.ipynb`](verification/known_solutions.ipynb) shows each test with plots and a pass/fail table, and [`tests/test_verification.py`](tests/test_verification.py) runs the same checks in CI before every deploy.
 
 | Test | What it checks | Result |
 |---|---|---|
 | Ritter dry-bed dam break (exact solution) | flux, CFL, dry front | L2 error 5.3 × 10⁻³ at N = 3200; convergence rate rising 0.72 → 0.90 |
 | Stoker wet-bed dam break (exact solution) | shock capturing (the limiter) | L1 rate ≈ 1; shock within 0.8 cells of the exact position; no oscillations (overshoot 1.9 × 10⁻⁴ m on a 0.30 m jump) |
-| Uniform Voellmy flow (exact ODE solution) | source terms | terminal velocity to 2 × 10⁻¹⁴; transient error first order in Δt |
+| Stoker dam break on a 20° slope with Coulomb friction (exact, by an accelerating-frame transformation) | a bore with gravity and friction acting | L1 rate ≈ 1; shock within 0.9 cells; every cell moves at exactly the predicted minimum speed m t |
+| Uniform Voellmy flow (exact ODE solution) | Voellmy drag term | terminal velocity to 2 × 10⁻¹⁴; transient error first order in Δt |
 | Mass conservation | conservative update | relative error ≤ 6 × 10⁻¹⁶ |
 
-Convergence rates stay below 1 in L2 because the front and the rarefaction-head kink are handled at first order; this is expected and explained in the notebook. Not covered by an exact solution: the bore at the slope break with friction acting, which is checked only by mass conservation and grid convergence of runout.
+Convergence rates stay below 1 in L2 because the front and the rarefaction-head kink are handled at first order; this is expected and explained in the notebook. Not covered by an exact solution: the bore at the slope break itself and Voellmy drag acting on a bore, which are checked only by mass conservation and grid convergence of runout.
 
 ## Model limits
 
@@ -60,6 +61,7 @@ Convergence rates stay below 1 in L2 because the front and the rarefaction-head 
 - Constant effective friction, with no pore-pressure evolution and no entrainment.
 - Single-phase mixture.
 - The scheme drops to first order at the front (flux limiter), so the front is smeared.
+- The peak deposit thickness is not grid-converged (it still rises by a few tenths of a metre per grid halving), so the app shows it as approximate; runout converges to about a metre.
 - φ and ξ trade off against each other, so matching a runout distance does not identify either one.
 - The φ and ξ ranges shown in the app come from the RAMMS::DEBRISFLOW manual, a model with yield-stress and curvature terms this one lacks; they are a guide, not calibrated values for this model.
 
@@ -70,9 +72,9 @@ solver/                 NumPy-only solver, used by both the app and the verifica
   core.py               finite-volume scheme: fluxes, limiter, update, sources, boundaries
   runout.py             two-reach bed, release block, stopping rule, metrics
 tests/
-  test_verification.py  Ritter, Stoker, uniform Voellmy flow, mass conservation
+  test_verification.py  Ritter, Stoker, sloping Stoker with friction, uniform Voellmy flow, mass conservation
 verification/
-  ritter_dam_break.ipynb  verification notebook with plots
+  known_solutions.ipynb   verification notebook with plots
 web/
   index.html, app.js, style.css   UI and plotting (main thread)
   worker.js             Web Worker: loads Pyodide 0.28.3 + NumPy, runs the solver
@@ -92,7 +94,7 @@ python tests/test_verification.py
 Re-run the verification notebook:
 
 ```bash
-cd verification && jupyter nbconvert --to notebook --execute --inplace ritter_dam_break.ipynb
+cd verification && jupyter nbconvert --to notebook --execute --inplace known_solutions.ipynb
 ```
 
 Serve the site with the same layout as GitHub Pages, then open http://localhost:8765/:
@@ -110,6 +112,7 @@ Pushing to `main` triggers [`.github/workflows/pages.yml`](.github/workflows/pag
 ## References
 
 - Savage, S. B. and Hutter, K. (1989). The motion of a finite mass of granular material down a rough incline. *J. Fluid Mech.* 199, 177–215. doi:10.1017/S0022112089000340
+- Mangeney, A., Heinrich, P. and Roche, R. (2000). Analytical solution for testing debris avalanche numerical models. *Pure Appl. Geophys.* 157 (dam break with Coulomb friction on a slope; the sloping-Stoker test uses the same construction).
 - Voellmy, A. (1955). Über die Zerstörungskraft von Lawinen. *Schweizerische Bauzeitung* 73.
 - George, D. L. and Iverson, R. M. (2014). A depth-averaged debris-flow model that includes the effects of evolving dilatancy. II. Numerical predictions and experimental tests. *Proc. R. Soc. A* 470, 20130820. doi:10.1098/rspa.2013.0820
 - Lax, P. D. and Wendroff, B. (1960). Systems of conservation laws. *Commun. Pure Appl. Math.* 13.

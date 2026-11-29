@@ -83,7 +83,7 @@ Cross-check (run 2026-11-19; symbolic with SymPy, numeric with a prototype NumPy
 - Pure (unlimited) Lax-Wendroff is not an option: it oscillates at the bore that forms at the slope break and drives h negative. Do not remove the limiter or the dry-front safeguard without rerunning the runout at dx = 1, 0.5 and 0.25 m.
 - Explicit update with operator splitting for the source terms.
 - Time step: dt = CFL * dx / max(|u| + c). Recompute every step.
-- Dry front: threshold h_min below which h and hu are set to zero. Never divide by h without a guard.
+- Dry front: threshold h_min = 1e-10 m below which a cell is dry: u is defined as 0 and hu is set to 0. h itself is NOT zeroed, because deleting the thin tail every step would destroy exact mass conservation. Never divide by h without a guard.
 - Voellmy drag in the velocity equation is g u|u| / (xi h), which blows up as h -> 0. Treat it semi-implicitly (or skip it below h_min).
 - Coulomb stopping rule at u = 0: if |gravity term| <= friction term, the material stays at rest. No sign chatter around u = 0.
 - Expect smearing at the debris front (the limiter is first order there) and a convergence rate below 1 near it. Expect a small glitch at the sonic point of a transonic rarefaction (x = 0 in Ritter), a known Lax-Wendroff artifact. State these rather than hiding them.
@@ -123,10 +123,10 @@ Keep comments accurate. When code changes, update the comment in the same edit. 
 
 ## Verification notebook
 
-A separate Jupyter notebook (`verification/ritter_dam_break.ipynb`) verifies the solver against the exact dam-break solution. It is a deliverable and must be readable in a presentation.
+A separate Jupyter notebook (`verification/known_solutions.ipynb`) verifies the solver against exact solutions (dam breaks and uniform Voellmy flow). It is a deliverable and must be readable in a presentation. The notebook file itself is the source of truth: edit it directly (Lillian edits it in Jupyter), and never regenerate it from a script, which would overwrite those edits.
 
 - Import the real solver from `solver/`. Never reimplement the scheme in the notebook.
-- Cases: flat bed (theta = 0), no friction (mu = 0 and xi -> infinity). First the dry-bed Ritter solution, then the wet-bed Stoker solution (formulas below). Stoker is required, not optional: Ritter has no shock, so it cannot test the flux limiter (pure, unlimited Lax-Wendroff passes Ritter but fails on the app's runout).
+- Cases: flat bed (theta = 0), no friction (mu = 0 and xi -> infinity). First the dry-bed Ritter solution, then the wet-bed Stoker solution (formulas below). Stoker is required, not optional: Ritter has no shock, so it cannot test the flux limiter (pure, unlimited Lax-Wendroff passes Ritter but fails on the app's runout). Then Stoker on a uniform slope with Coulomb friction (gravity and friction acting on a bore; see Verification item 3).
 - Overlay numerical h(x, t) and u(x, t) on the exact curves at several times. Mark the rarefaction head at x = -c0 t and the front at x = 2 c0 t.
 - Report the L2 (and max) error of h against the exact solution at a fixed time. Run a refinement study: halve dx at fixed CFL and plot error vs. dx on log-log axes with a reference slope-1 line (a guide only, not a pass criterion). State the measured rate and explain any deviation (front smearing lowers the rate).
 - Report mass conservation error.
@@ -142,10 +142,11 @@ A separate Jupyter notebook (`verification/ritter_dam_break.ipynb`) verifies the
    - Earlier scheme (first-order Rusanov), kept for comparison: L1 0.56 to 0.79, L2 0.54 to 0.72, L2 error 1.2e-2 at N = 3200, mass error <= 4e-16.
    - Both trend toward but stay below 1, because the front and the head kink are handled at first order. Do not make "slope = 1" or "slope = 2" a pass criterion. Report the measured rate and explain it.
 2. Stoker wet-bed dam break: theta = 0, no friction, h_L = 1 m, h_R = 0.1 m, t = 1 s. Exact solution: rarefaction with u + 2c constant, so u_m = 2 (c_L - c_m); shock by Rankine-Hugoniot, u_m = (h_m - h_R) sqrt(g (h_m + h_R) / (2 h_m h_R)), speed s = h_m u_m / (h_m - h_R); solve for h_m by root finding (h_m = 0.3962 m, s = 3.1051 m/s). Derived here; SWASHES compiles the same case. Pass criteria: L1 rates > 0.7, shock position within 2 cells, no undershoot ahead of the shock, plateau overshoot < 1% of the jump, mass error < 1e-13. Measured 2026-11-23 (N = 100 to 3200): L1 rates 1.02, 0.95, 0.98, 1.01, 0.83; shock 0.5 to 0.8 cells behind the exact position; overshoot 1.9e-4 m at N = 3200. Do not use L2 as a criterion here: a captured shock limits L2 to rate 1/2 on average, and at N = 1600 to 3200 the L2 error stalls (rate 0.05) because it depends on where the jump falls inside a cell.
-3. Steady uniform flow with Voellmy friction: u_t = sqrt(xi h (sin(theta) - mu cos(theta))). Tests the source terms separately, since both dam breaks turn them off.
-4. Mass conservation to near machine precision on closed domains.
+3. Stoker dam break on a uniform slope with Coulomb friction: theta = 20 deg, phi = 10 deg, xi = infinity, h_L = 1 m, h_R = 0.1 m, t = 1 s. With tan(theta) > mu every cell moves downslope (u > 0), so gravity minus friction is a uniform acceleration m = g (sin(theta) - mu cos(theta)) = 1.730 m/s^2 and the equations are Galilean invariant in a frame accelerating at m. Exact solution: h(x, t) = h_Stoker(x - m t^2/2, t) and u = u_Stoker(x - m t^2/2, t) + m t, with g replaced by g cos(theta) in the Stoker formulas. Same construction as Mangeney, Heinrich and Roche (2000), Pure Appl. Geophys. 157, for the dry-bed case (unverified). Pass criteria: L1 rates > 0.7, shock within 2 cells, no undershoot ahead of the shock, min u >= m t (the condition the exact solution needs), mass error < 1e-13. Measured 2026-11-28 (N = 100 to 3200): L1 rates 0.84, 1.08, 0.95, 1.02, 1.02; shock 0.6 to 0.9 cells behind; min u = m t exactly. The sonic-point glitch appears at x = -m t^2/2 (the fixed-frame sonic point), not at x = 0. Not covered: the slope break (varying cos(theta)) and Voellmy drag, whose u|u| term breaks the Galilean invariance.
+4. Steady uniform flow with Voellmy friction: u_t = sqrt(xi h (sin(theta) - mu cos(theta))). Tests the drag term, which the dam breaks turn off.
+5. Mass conservation to near machine precision on closed domains.
 
-A change to the flux, source terms, or dry-front handling is not done until all four pass. No exact solution covers the bore at the slope break with friction acting; that is checked only by mass conservation and grid convergence of runout.
+A change to the flux, source terms, or dry-front handling is not done until all five pass. No exact solution covers the bore at the slope break itself or Voellmy drag acting on a bore; those are checked only by mass conservation and grid convergence of runout. Max deposit thickness is not grid-converged (6.6 / 7.1 / 7.5 / 7.7 m at dx = 2 / 1 / 0.5 / 0.25 m for the default inputs), so the UI shows it to one decimal, marked approximate.
 
 ## Coding rules
 
@@ -181,7 +182,7 @@ Define success criteria. Loop until verified.
 - For multi-step tasks, state a brief plan, each step with its check:
   1. [Step] -> verify: [check]
   2. [Step] -> verify: [check]
-- In this repo the verification suite (Ritter, Stoker, steady Voellmy flow, mass conservation) is the default success criterion for any solver change.
+- In this repo the verification suite (Ritter, Stoker, sloping Stoker with Coulomb friction, steady Voellmy flow, mass conservation) is the default success criterion for any solver change.
 
 ## Decision-making rules (critical thinking partner)
 
@@ -217,6 +218,7 @@ Project-specific application:
 - Constant effective friction, with no pore-pressure evolution and no entrainment
 - Single-phase mixture
 - The scheme drops to first order at the front (flux limiter), so the front is smeared
+- The peak deposit thickness is not grid-converged (it still rises by a few tenths of a metre per grid halving); runout converges to about a metre
 - Phi and xi trade off against each other, so matching a runout distance does not identify either one
 - The phi and xi ranges shown in the UI come from RAMMS, a model with yield-stress and curvature terms this one lacks; they are a guide, not calibrated values for this model
 
@@ -225,6 +227,6 @@ Project-specific application:
 All Python runs in the `geophys` conda env (NumPy, SciPy, Matplotlib, Jupyter; no pytest).
 
 - Solver tests: `conda run -n geophys python tests/test_verification.py`
-- Verification notebook: `cd verification && conda run -n geophys jupyter nbconvert --to notebook --execute --inplace ritter_dam_break.ipynb`
+- Verification notebook: `cd verification && conda run -n geophys jupyter nbconvert --to notebook --execute --inplace known_solutions.ipynb`
 - Build and serve the site locally (same layout as Pages): `rm -rf _site && mkdir _site && cp -r web/* _site/ && mkdir _site/solver && cp solver/*.py _site/solver/ && conda run -n geophys python -m http.server 8765 -d _site`, then open http://localhost:8765/
 - Deploy: push to `main`; `.github/workflows/pages.yml` runs the tests, then publishes `_site` to Pages. One-time setup: repo Settings → Pages → Source = "GitHub Actions".
