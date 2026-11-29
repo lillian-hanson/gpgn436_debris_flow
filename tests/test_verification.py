@@ -4,8 +4,10 @@ Verification suite for the solver (the default success criterion for any solver 
     1. Ritter dry-bed dam break (flat bed, no friction): error decreases under refinement.
     2. Stoker wet-bed dam break (flat bed, no friction): a real shock, so it tests the flux
        limiter (shock position, no oscillations, L1 convergence).
-    3. Voellmy flow on a uniform slope: transient and terminal velocity vs. the exact ODE solution.
-    4. Mass conservation on a closed domain, and mass bookkeeping in the app's runout run.
+    3. Stoker dam break on a uniform slope with Coulomb friction: a bore with gravity and
+       friction acting, exact by a Galilean (accelerating-frame) transformation.
+    4. Voellmy flow on a uniform slope: transient and terminal velocity vs. the exact ODE solution.
+    5. Mass conservation on a closed domain, and mass bookkeeping in the app's runout run.
 
 Runs with plain Python (no pytest needed):  python tests/test_verification.py
 Every test calls the same solver functions the web app uses.
@@ -59,35 +61,35 @@ def test_ritter():
     assert np.all(rates > 0.4), "Ritter error is not converging"
 
 
-def stoker_middle_state(hL, hR):
+def stoker_middle_state(hL, hR, g=core.G):
     """
     Middle state (h_m, u_m) and shock speed s of the wet-bed dam break (Stoker).
 
     The left-going rarefaction keeps u + 2c constant:  u_m = 2 (c_L - c_m).
     The right-going shock satisfies Rankine-Hugoniot:  u_m = (h_m - h_R) sqrt(g (h_m + h_R) / (2 h_m h_R)),
     with speed s = h_m u_m / (h_m - h_R). h_m is found by bisection on (h_R, h_L), so the
-    test needs only NumPy (CI does not install SciPy).
+    test needs only NumPy (CI does not install SciPy). On a slope, pass g = g cos(theta).
     """
-    cL = np.sqrt(core.G * hL)
+    cL = np.sqrt(g * hL)
 
     def mismatch(hm):
-        return 2 * (cL - np.sqrt(core.G * hm)) - (hm - hR) * np.sqrt(core.G * (hm + hR) / (2 * hm * hR))
+        return 2 * (cL - np.sqrt(g * hm)) - (hm - hR) * np.sqrt(g * (hm + hR) / (2 * hm * hR))
 
     lo, hi = hR, hL                      # mismatch(hR) > 0 > mismatch(hL)
     for _ in range(200):
         mid = 0.5 * (lo + hi)
         lo, hi = (mid, hi) if mismatch(mid) > 0 else (lo, mid)
     hm = 0.5 * (lo + hi)
-    um = 2 * (cL - np.sqrt(core.G * hm))
+    um = 2 * (cL - np.sqrt(g * hm))
     return hm, um, hm * um / (hm - hR)
 
 
-def stoker_exact(x, t, hL, hR):
+def stoker_exact(x, t, hL, hR, g=core.G):
     """Wet-bed dam break: rarefaction, constant middle state, shock into depth hR."""
-    hm, um, s = stoker_middle_state(hL, hR)
-    cL, cm = np.sqrt(core.G * hL), np.sqrt(core.G * hm)
+    hm, um, s = stoker_middle_state(hL, hR, g)
+    cL, cm = np.sqrt(g * hL), np.sqrt(g * hm)
     xi = x / t
-    h = np.where(xi < -cL, hL, np.where(xi < um - cm, (2 * cL - xi) ** 2 / (9 * core.G),
+    h = np.where(xi < -cL, hL, np.where(xi < um - cm, (2 * cL - xi) ** 2 / (9 * g),
                                         np.where(xi < s, hm, hR)))
     u = np.where(xi < -cL, 0.0, np.where(xi < um - cm, 2.0 / 3.0 * (cL + xi),
                                          np.where(xi < s, um, 0.0)))
@@ -135,6 +137,52 @@ def test_stoker():
     # with noise from where the jump falls inside a cell.
     assert np.all(rates > 0.7), "Stoker L1 error is not converging at about first order"
     assert overshoot < 0.01 * (hm - hR), "oscillation on the plateau behind the shock"
+
+
+def test_stoker_incline_coulomb():
+    """
+    Stoker dam break on a uniform slope with Coulomb friction: a bore with friction acting.
+
+    On a uniform slope with tan(theta) > mu, every cell moves downslope (u > 0) for t > 0,
+    so gravity minus Coulomb friction is the same constant acceleration everywhere:
+        m = g (sin(theta) - mu cos(theta)).
+    The equations are then Galilean invariant under a frame accelerating at m, so the exact
+    solution is the flat-bed Stoker solution with g -> g cos(theta), seen from that frame:
+        h(x, t) = h_Stoker(x - m t^2 / 2, t),   u(x, t) = u_Stoker(x - m t^2 / 2, t) + m t
+    (the same construction as Mangeney et al. 2000 for the dry-bed case).
+    Not covered: the slope break (varying cos(theta)) and Voellmy drag, whose u|u| term
+    breaks the Galilean invariance.
+    """
+    theta, mu = np.radians(20.0), np.tan(np.radians(10.0))
+    hL, hR, t_end = 1.0, 0.1, 1.0
+    g_normal = core.G * np.cos(theta)
+    m = core.G * (np.sin(theta) - mu * np.cos(theta))
+    hm, um, s = stoker_middle_state(hL, hR, g_normal)
+    shift = 0.5 * m * t_end**2          # how far the accelerating frame has moved
+
+    L1 = []
+    for n in [100, 200, 400, 800, 1600]:
+        dx = 20.0 / n
+        x = -10.0 + (np.arange(n) + 0.5) * dx
+        h, hu = np.where(x < 0.0, hL, hR), np.zeros(n)
+        m0 = np.sum(h) * dx
+        h, hu, _, out_l, out_r = core.run_until(h, hu, 0.0, t_end, dx, core.uniform_bed(n, theta),
+                                                mu, np.inf, ("open", "open"))
+        h_ex, _ = stoker_exact(x - shift, t_end, hL, hR, g_normal)
+        L1.append(np.sum(np.abs(h - h_ex)) * dx)
+        assert abs(np.sum(h) * dx + out_l + out_r - m0) / m0 < 1e-13
+        # the exact solution assumes every cell moves downslope at least as fast as m t
+        assert np.min(core.velocity(h, hu)) > m * t_end - 1e-9
+
+        h_mid = 0.5 * (hm + hR)
+        j = np.nonzero(h >= h_mid)[0][-1]
+        x_shock = x[j] + (h[j] - h_mid) / (h[j] - h[j + 1]) * dx
+        assert abs(x_shock - (s * t_end + shift)) < 2 * dx
+        assert np.min(h[x > s * t_end + shift]) >= hR - 1e-12, "undershoot ahead of the shock"
+    rates = np.log2(np.array(L1[:-1]) / np.array(L1[1:]))
+    print(f"  Stoker on 20 deg slope, phi = 10 deg: acceleration m = {m:.4f} m/s^2")
+    print("  Stoker-incline L1 rates:", np.array2string(rates, precision=2))
+    assert np.all(rates > 0.7), "sloping Stoker L1 error is not converging at about first order"
 
 
 def test_steady_voellmy():
@@ -198,7 +246,8 @@ def test_mass_conservation():
 
 
 if __name__ == "__main__":
-    for test in (test_ritter, test_stoker, test_steady_voellmy, test_mass_conservation):
+    for test in (test_ritter, test_stoker, test_stoker_incline_coulomb, test_steady_voellmy,
+                 test_mass_conservation):
         print(test.__name__)
         test()
     print("all verification tests passed")

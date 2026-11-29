@@ -75,6 +75,9 @@ def two_reach_theta(s, theta1):
 
     Equation: theta = theta1 for s <= S_BREAK - BREAK_WIDTH/2, RUNOUT_SLOPE for
         s >= S_BREAK + BREAK_WIDTH/2, linear in s in between.
+    Discretization: evaluated exactly (no averaging) at whatever positions are passed in:
+        cell centres s_i for the gravity and friction sources, interfaces s_{i-1/2} for the
+        cos(theta) in the pressure flux.
     Why: see BREAK_WIDTH. Evaluating the same function at cell centres (sources) and at
         interfaces (pressure flux) keeps the two consistent.
     Units and shapes: s (m), any shape; theta1 (rad). Returns theta (rad), same shape.
@@ -82,7 +85,9 @@ def two_reach_theta(s, theta1):
         changes the slope; it does not model the extra normal stress of a concave bend.
     """
     theta2 = np.radians(RUNOUT_SLOPE_DEG)
+    # fraction of the way through the ramp: 0 above it, 1 below it, linear across its 20 m
     frac = np.clip((s - (S_BREAK - 0.5 * BREAK_WIDTH)) / BREAK_WIDTH, 0.0, 1.0)
+    # theta(s) = theta1 + frac (theta2 - theta1)
     return theta1 + frac * (theta2 - theta1)
 
 
@@ -92,10 +97,16 @@ def bed_profile(s_faces, theta_faces):
 
     Equation: dX/ds = cos(theta), dZ/ds = -sin(theta), X(0) = Z(0) = 0.
     Discretization: trapezoid rule on the interfaces.
+    Why: the solver works in the bed-following coordinate s, but a side view needs real
+        horizontal distance and elevation. Plotting only; the solver never uses X or Z.
     Units and shapes: s_faces (m), theta_faces (rad), shape (N+1,); returns X, Z (N+1,).
+    Known weakness: none for the solver. The side view draws the flow depth vertically
+        above these points, although h is measured normal to the bed (see app.js).
     """
     ds = np.diff(s_faces)
+    # X(s) = integral of cos(theta) ds, trapezoid rule, starting at X(0) = 0
     X = np.concatenate([[0.0], np.cumsum(ds * 0.5 * (np.cos(theta_faces[1:]) + np.cos(theta_faces[:-1])))])
+    # Z(s) = -integral of sin(theta) ds (the bed goes down as s increases), Z(0) = 0
     Z = -np.concatenate([[0.0], np.cumsum(ds * 0.5 * (np.sin(theta_faces[1:]) + np.sin(theta_faces[:-1])))])
     return X, Z
 
@@ -104,18 +115,30 @@ def front_position(h, s, dx):
     """
     Front position s_front (m): last point where h crosses H_FRONT, linearly interpolated.
 
+    Equation: s_front(t) = largest s with h(s, t) = H_FRONT (the exact model's front is
+        where h = 0; a threshold is needed because the scheme leaves a smeared thin tail).
     Discretization: j = last cell with h >= H_FRONT; s_front lies between centres s[j]
         and s[j+1] where the linear interpolant of h equals H_FRONT. Interpolation keeps
         s_front from jumping in steps of dx, which would make front speeds noisy.
+    Why: runout and peak front speed are both read off this curve, so it must be smooth in
+        time and insensitive to the exponentially thin tail ahead of the real front.
+        1 cm is thin compared with the 3 m release and deposits of metres, but thick
+        compared with that tail.
     Units and shapes: h (m), s (m) cell centres, shape (N,); dx (m). Returns s_front (m);
         0 if no cell exceeds H_FRONT, DOMAIN_LENGTH if the front reached the outlet.
+    Known weakness: runout depends on the threshold. A smeared front makes the 1 cm
+        contour run slightly ahead of the true edge, so runout is slightly overestimated.
     """
+    # indices of all cells at least H_FRONT deep
     above = np.nonzero(h >= H_FRONT)[0]
     if above.size == 0:
         return 0.0
+    # the front is just downstream of the last such cell
     j = above[-1]
     if j == h.size - 1:
+        # still thick at the outlet: the front has left the domain
         return DOMAIN_LENGTH
+    # linear interpolation between centres s[j] (h >= H_FRONT) and s[j+1] (h < H_FRONT)
     return s[j] + (h[j] - H_FRONT) / (h[j] - h[j + 1]) * dx
 
 
@@ -131,6 +154,7 @@ def run_runout(volume, width, theta1_deg, phi_deg, xi, n_cells=N_CELLS, on_snaps
         - peak front speed = max over snapshots of (s_front(t) - s_front(t - SNAP_DT)) / SNAP_DT.
         - peak Froude number = max over all steps of |u| / sqrt(g h cos(theta)) at the cell
           with the largest discharge |hu| (the flow body; at the front itself Fr -> inf).
+        - max deposit thickness = max h at the end of the run.
         - mass error = (V_in_domain + V_outflow - V0) / V0, should be ~1e-15.
     Units and shapes: volume (m^3), width b (m), theta1_deg, phi_deg (degrees), xi (m/s^2).
         on_snapshot(t, h, u, s_front) is called every SNAP_DT (t in s, h in m, u in m/s,
@@ -142,27 +166,38 @@ def run_runout(volume, width, theta1_deg, phi_deg, xi, n_cells=N_CELLS, on_snaps
         Numerical diffusion also makes an arrested deposit creep, so the stopping rule
         itself shifts runout by a few metres. If the front reaches the outlet, runout is
         reported as DOMAIN_LENGTH and only means "at least 600 m".
+        Max deposit thickness is NOT grid-converged: for the default inputs it is
+        6.6 / 7.1 / 7.5 / 7.7 m at dx = 2 / 1 / 0.5 / 0.25 m (the pile at the slope break
+        sharpens as the grid is refined), while runout converges to about 1 m. The app
+        therefore shows it to one decimal, marked approximate.
     """
     dx = DOMAIN_LENGTH / n_cells
     # cell interfaces s_{i-1/2} (N+1,) and centres s_i (N,)
     s_faces = np.linspace(0.0, DOMAIN_LENGTH, n_cells + 1)
     s = 0.5 * (s_faces[:-1] + s_faces[1:])
 
+    # Bed: slope at cell centres (gravity, friction) and at interfaces (pressure flux).
+    # Same dictionary layout as core.uniform_bed.
     theta1 = np.radians(theta1_deg)
     theta_c = two_reach_theta(s, theta1)
     theta_f = two_reach_theta(s_faces, theta1)
     bed = {"cos_c": np.cos(theta_c), "sin_c": np.sin(theta_c), "cos_f": np.cos(theta_f)}
+    # Coulomb friction coefficient from the friction angle: mu = tan(phi)
     mu = np.tan(np.radians(phi_deg))
 
     # Release block: depth H0 over length L0 = V / (b H0). The last partly covered cell
     # gets a proportional depth so the discrete volume equals V exactly.
     L0 = volume / (width * H0)
+    # The block must fit on the upper reach, or part of it would start on the runout reach.
     if L0 > S_BREAK - 0.5 * BREAK_WIDTH:
         raise ValueError(
             f"Release block is {L0:.0f} m long (V / (b h0)), longer than the upper reach "
             f"({S_BREAK - 0.5 * BREAK_WIDTH:.0f} m). Reduce the volume or widen the channel.")
+    # h = H0 in fully covered cells, H0 * (covered fraction) in the cell containing L0, 0 beyond
     h = H0 * np.clip((L0 - s_faces[:-1]) / dx, 0.0, 1.0)
+    # released at rest: u = 0
     hu = np.zeros(n_cells)
+    # initial volume V0 = sum(h) dx b (equals V up to round-off)
     V0 = np.sum(h) * dx * width
 
     t = 0.0
@@ -175,12 +210,14 @@ def run_runout(volume, width, theta1_deg, phi_deg, xi, n_cells=N_CELLS, on_snaps
     next_snap = SNAP_DT
     stopped = False
 
+    # Time loop: the same core.step the verification tests use, repeated until the front stops.
     while True:
+        # CFL cap: dt = CFL dx / max(|u| + c), recomputed every step
         dt = core.cfl_dt(h, hu, bed["cos_c"], dx)
         # wall upstream (closed release area), open outflow at the downstream end
         h, hu, _, flux_right = core.step(h, hu, dt, dx, bed, mu, xi, ("wall", "open"))
         t += dt
-        # volume that left through the outlet (m^3)
+        # volume that left through the outlet (m^3): mass flux (m^2/s) * dt * width
         v_out += dt * flux_right * width
 
         u = core.velocity(h, hu)
@@ -192,6 +229,7 @@ def run_runout(volume, width, theta1_deg, phi_deg, xi, n_cells=N_CELLS, on_snaps
             fr = abs(u[i]) / np.sqrt(core.G * h[i] * bed["cos_c"][i])
             peak_froude = max(peak_froude, fr)
 
+        # every SNAP_DT of simulated time: record the front and stream a snapshot
         if t >= next_snap:
             times.append(t)
             fronts.append(front_position(h, s, dx))
@@ -200,14 +238,19 @@ def run_runout(volume, width, theta1_deg, phi_deg, xi, n_cells=N_CELLS, on_snaps
             next_snap += SNAP_DT
             # Stopping rule: front (nearly) stationary over the last STOP_WINDOW. Running
             # on would only let numerical diffusion creep the deposit (see FRONT_STOP_SPEED).
+            # k = number of snapshots in the window (10 s / 0.5 s = 20)
             k = round(STOP_WINDOW / SNAP_DT)
             if len(fronts) > k:
+                # average front speed over the window: (s_front now - s_front 10 s ago) / 10 s
                 stopped = (fronts[-1] - fronts[-1 - k]) / (times[-1] - times[-1 - k]) < FRONT_STOP_SPEED
+            # T_MAX safeguard: prevents an endless run if the front never stops
             if stopped or t >= T_MAX:
                 break
 
+    # Metrics, all computed from the solver output above.
     times = np.array(times)
     fronts = np.array(fronts)
+    # front speed between consecutive snapshots: (s_front(t_k) - s_front(t_k-1)) / (t_k - t_k-1)
     front_speeds = np.diff(fronts) / np.diff(times)
     X, Z = bed_profile(s_faces, theta_f)
 

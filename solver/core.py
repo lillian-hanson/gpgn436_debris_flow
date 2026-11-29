@@ -36,6 +36,16 @@ Design decisions from CLAUDE.md that affect this module:
       is evaluated at the interface and used for BOTH states there (see `rusanov_flux`).
     - NumPy only: this exact module runs in the browser (Pyodide) and in the notebook.
 
+Reading order for a walkthrough (each function calls the ones listed under it):
+    step                      one time step = hyperbolic part, then sources
+      hyperbolic_update       U[i] -= dt/dx (F[i+1/2] - F[i-1/2]) with the limited flux
+        add_ghosts            boundary conditions
+        rusanov_flux          low-order flux (robust, diffusive)
+        lax_wendroff_flux     high-order flux (accurate, oscillates at shocks)
+        flux_limiter          how much of each to use at every interface
+      apply_sources           gravity, Coulomb friction, Voellmy drag
+    cfl_dt, run_until         time step size and the time loop
+
 Array conventions used throughout:
     N cells, cell i covers [x_{i-1/2}, x_{i+1/2}], width dx (uniform).
     h, hu, cos_c, sin_c : shape (N,), cell averages / cell-centre values, U[i].
@@ -93,6 +103,8 @@ def velocity(h, hu):
     """
     # Dry-front guard: never divide by h < H_MIN (prevents u -> infinity at the front).
     wet = h >= H_MIN
+    # u[i] = hu[i] / h[i] in wet cells, 0 in dry cells. The inner np.where puts 1.0 in the
+    # dry cells' denominator so NumPy never evaluates hu / 0, even in the discarded branch.
     return np.where(wet, hu / np.where(wet, h, 1.0), 0.0)
 
 
@@ -112,6 +124,7 @@ def cfl_dt(h, hu, cos_c, dx):
     u = velocity(h, hu)
     # fastest signal speed |u| + c, with c = sqrt(g h cos(theta)) the gravity-wave speed
     smax = np.max(np.abs(u) + np.sqrt(G * h * cos_c))
+    # dt = CFL * dx / max(|u| + c): the fastest wave crosses at most 0.45 of a cell per step
     return CFL * dx / smax
 
 
@@ -133,22 +146,29 @@ def add_ghosts(h, hu, bc):
     """
     left, right = bc
 
-    # left ghosts, outermost first
+    # left ghosts, listed outermost first: [ghost 0, ghost 1 | cell 0, cell 1, ...]
     if left == "periodic":
+        # periodic: the last two real cells wrap around to the left
         hl, hul = h[-2:], hu[-2:]
     elif left == "wall":
+        # wall: mirror image [cell 1, cell 0], with hu negated so the flux carries no mass
         hl, hul = h[1::-1], -hu[1::-1]
     else:
+        # open: zero gradient, both ghosts copy cell 0
         hl, hul = np.full(2, h[0]), np.full(2, hu[0])
 
-    # right ghosts, innermost first
+    # right ghosts, listed innermost first: [..., cell N-2, cell N-1 | ghost, ghost]
     if right == "periodic":
+        # periodic: the first two real cells wrap around to the right
         hr, hur = h[:2], hu[:2]
     elif right == "wall":
+        # wall: mirror image [cell N-1, cell N-2], with hu negated
         hr, hur = h[:-3:-1], -hu[:-3:-1]
     else:
+        # open: zero gradient, both ghosts copy cell N-1
         hr, hur = np.full(2, h[-1]), np.full(2, hu[-1])
 
+    # padded arrays, shape (N+4,): real cell i is at padded index i+2
     return np.concatenate([hl, h, hr]), np.concatenate([hul, hu, hur])
 
 
@@ -157,11 +177,20 @@ def physical_flux(h, hu, cos_theta):
     Physical flux F(U) of the system.
 
     Equation: F(U) = [hu, hu^2/h + 0.5 g cos(theta) h^2].
+    Discretization: evaluated pointwise at whatever states are passed in: the two cell
+        states at an interface (Rusanov) or the half-step interface state (Lax-Wendroff).
+    Why: one shared F(U) keeps the two numerical fluxes consistent with each other. Both
+        reduce to exactly this F when U_L = U_R, which is what makes the scheme conservative
+        and consistent. hu^2/h is computed as hu * u so the dry-cell guard in `velocity`
+        applies.
     Units and shapes: h (m), hu (m^2/s), cos_theta (-), matching shapes; returns
         (mass flux in m^2/s, momentum flux in m^3/s^2).
+    Known weakness: in a dry cell (h < H_MIN) the advective term is 0 even if hu is not;
+        harmless because `apply_sources` resets hu to 0 in dry cells every step.
     """
     u = velocity(h, hu)
-    # mass flux: (hu); momentum flux: hu * u (advection) + 0.5 g cos(theta) h^2 (pressure)
+    # mass flux: hu
+    # momentum flux: hu * u (advection, = hu^2/h) + 0.5 g cos(theta) h^2 (hydrostatic pressure)
     return hu, hu * u + 0.5 * G * cos_theta * h**2
 
 
@@ -191,16 +220,19 @@ def rusanov_flux(hL, huL, hR, huR, cos_f):
     uL = velocity(hL, huL)
     uR = velocity(hR, huR)
 
-    # local maximum wave speed |u| + sqrt(g h cos(theta)) over both interface states
+    # a = max(|u_L| + c_L, |u_R| + c_R), c = sqrt(g h cos(theta)): the fastest wave speed
+    # at the interface (eigenvalues u +/- c of the flux Jacobian)
     a = np.maximum(np.abs(uL) + np.sqrt(G * hL * cos_f),
                    np.abs(uR) + np.sqrt(G * hR * cos_f))
 
+    # F(U_L), F(U_R), both with the same interface cos(theta)
     fhL, fhuL = physical_flux(hL, huL, cos_f)
     fhR, fhuR = physical_flux(hR, huR, cos_f)
 
-    # central average minus the Rusanov dissipation term
-    F_h = 0.5 * (fhL + fhR) - 0.5 * a * (hR - hL)
-    F_hu = 0.5 * (fhuL + fhuR) - 0.5 * a * (huR - huL)
+    # F[i+1/2] = 0.5 (F(U_L) + F(U_R)) - 0.5 a (U_R - U_L)
+    #            central average      - dissipation (numerical diffusion ~ 0.5 a dx)
+    F_h = 0.5 * (fhL + fhR) - 0.5 * a * (hR - hL)          # mass component
+    F_hu = 0.5 * (fhuL + fhuR) - 0.5 * a * (huR - huL)     # momentum component
     return F_h, F_hu
 
 
@@ -220,17 +252,22 @@ def lax_wendroff_flux(hL, huL, hR, huR, cos_f, dt, dx):
     Known weakness: dispersive. On its own it oscillates at shocks and goes negative at a
         dry front, so it is only used through the limiter in `hyperbolic_update`.
     """
+    # F(U_L), F(U_R), both with the same interface cos(theta)
     fhL, fhuL = physical_flux(hL, huL, cos_f)
     fhR, fhuR = physical_flux(hR, huR, cos_f)
 
-    # predictor: half-step state at the interface
-    h_half = 0.5 * (hL + hR) - 0.5 * dt / dx * (fhR - fhL)
-    hu_half = 0.5 * (huL + huR) - 0.5 * dt / dx * (fhuR - fhuL)
+    # Step 1, predictor: advance the interface state by half a time step.
+    #   U*[i+1/2] = 0.5 (U_L + U_R) - 0.5 dt/dx (F(U_R) - F(U_L))
+    # (a Lax-Friedrichs step of size dt/2 centred on the interface)
+    h_half = 0.5 * (hL + hR) - 0.5 * dt / dx * (fhR - fhL)        # h*  (mass)
+    hu_half = 0.5 * (huL + huR) - 0.5 * dt / dx * (fhuR - fhuL)   # hu* (momentum)
     # Positivity safeguard: a negative predicted depth (possible at a strong shock) would
     # give a negative pressure term; clip it to 0.
     h_half = np.maximum(h_half, 0.0)
 
-    # corrector flux: the physical flux of the half-step state
+    # Step 2, corrector: the interface flux is the physical flux of the half-step state.
+    #   F_LW[i+1/2] = F(U*[i+1/2])
+    # Using the flux at t + dt/2 is what makes the update second order in time.
     return physical_flux(h_half, hu_half, cos_f)
 
 
@@ -238,6 +275,8 @@ def flux_limiter(hg, hug, hL, hR):
     """
     Limiter phi[i+1/2] in [0, 1] that blends Rusanov (phi = 0) and Lax-Wendroff (phi = 1).
 
+    Equation: none. The limiter is not a term of the PDE; it measures how smooth the
+        discrete solution is around each interface and decides which flux to trust there.
     Discretization, for q = h and q = hu, with jumps D[i+1/2] = q[i+1] - q[i]:
         r- = D[i-1/2] / D[i+1/2],   r+ = D[i+3/2] / D[i+1/2]   (smoothness on each side)
         phi_q = min(1, psi(r-), psi(r+)),   psi(r) = (r + |r|) / (1 + |r|)   (van Leer)
@@ -254,18 +293,28 @@ def flux_limiter(hg, hug, hL, hR):
         for the system; the verification suite (positivity, mass, convergence) is the check.
         It drops to first order at smooth extrema too, which caps the observed accuracy.
     """
+    # start from phi = 1 (pure Lax-Wendroff); each variable can only lower it
     phi = np.ones(hL.size)
+    # check both conserved variables: a jump in either h or hu marks a shock or extremum
     for q in (hg, hug):
-        # D[k] = q[k+1] - q[k]; interface i+1/2 sits between padded cells i+2 and i+3
+        # jumps between neighbouring padded cells: D[k] = q[k+1] - q[k]
+        # (interface i+1/2 sits between padded cells i+2 and i+3, i.e. it is jump D[i+2])
         D = np.diff(q)
+        # d0 = jump across this interface, dm = jump one interface to the left,
+        # dp = jump one interface to the right
         d0, dm, dp = D[1:-1], D[:-2], D[2:]
+        # where q is flat across the interface the two fluxes agree; avoid 0/0
         flat = d0 == 0.0
         d0_safe = np.where(flat, 1.0, d0)
+        # smoothness ratios: r ~ 1 smooth, r <= 0 at an extremum, r large or small at a kink
         r_minus = dm / d0_safe
         r_plus = dp / d0_safe
+        # van Leer function psi(r) = (r + |r|) / (1 + |r|): 0 for r <= 0, 1 at r = 1, < 2;
+        # take the smaller of the left-side and right-side values
         psi = np.minimum((r_minus + np.abs(r_minus)) / (1.0 + np.abs(r_minus)),
                          (r_plus + np.abs(r_plus)) / (1.0 + np.abs(r_plus)))
-        # a zero jump means both fluxes agree there; leave phi unconstrained
+        # phi = min(phi, psi), capped at 1 by the starting value; a zero jump means both
+        # fluxes agree there, so leave phi unconstrained
         phi = np.minimum(phi, np.where(flat, 1.0, psi))
 
     # Dry-front safeguard: first order next to (nearly) dry cells, where Lax-Wendroff
@@ -292,26 +341,33 @@ def hyperbolic_update(h, hu, dt, dx, cos_f, bc):
         front is still smeared and the convergence rate stays below 2 (and below 1 in L2
         near the front).
     """
+    # boundary conditions: two ghost cells per side (real cell i -> padded index i+2)
     hg, hug = add_ghosts(h, hu, bc)
-    # interface j (j = 0..N) lies between padded cells j+1 (left) and j+2 (right)
+    # left and right states at every interface j = 0..N (interface j is x_{j-1/2}):
+    # it lies between padded cells j+1 (left) and j+2 (right)
     hL, hR = hg[1:-2], hg[2:-1]
     huL, huR = hug[1:-2], hug[2:-1]
 
-    F_lo_h, F_lo_hu = rusanov_flux(hL, huL, hR, huR, cos_f)
-    F_hi_h, F_hi_hu = lax_wendroff_flux(hL, huL, hR, huR, cos_f, dt, dx)
-    phi = flux_limiter(hg, hug, hL, hR)
+    # the three ingredients at every interface:
+    F_lo_h, F_lo_hu = rusanov_flux(hL, huL, hR, huR, cos_f)                # robust, 1st order
+    F_hi_h, F_hi_hu = lax_wendroff_flux(hL, huL, hR, huR, cos_f, dt, dx)   # accurate, 2nd order
+    phi = flux_limiter(hg, hug, hL, hR)                                    # 0 = Rusanov, 1 = LW
 
-    # limited flux: Rusanov plus a limited fraction of the Lax-Wendroff correction
+    # limited flux: F = F_rusanov + phi (F_LW - F_rusanov)
+    # i.e. Rusanov plus the fraction phi of the Lax-Wendroff correction
     F_h = F_lo_h + phi * (F_hi_h - F_lo_h)
     F_hu = F_lo_hu + phi * (F_hi_hu - F_lo_hu)
 
     # conservative update: U[i] -= dt/dx * (F[i+1/2] - F[i-1/2])
-    h_new = h - dt / dx * (F_h[1:] - F_h[:-1])
-    hu_new = hu - dt / dx * (F_hu[1:] - F_hu[:-1])
+    # F[1:] is the flux on the right face of each cell, F[:-1] on its left face; whatever
+    # leaves one cell enters its neighbour, so total mass changes only at the boundaries
+    h_new = h - dt / dx * (F_h[1:] - F_h[:-1])          # mass:     h_t + (hu)_x = 0
+    hu_new = hu - dt / dx * (F_hu[1:] - F_hu[:-1])      # momentum: (hu)_t + (hu^2 + 0.5 g cos h^2)_x = 0
 
     # Positivity safeguard: removes round-off negatives so sqrt(g h cos) never sees h < 0.
     # The verification suite checks that this clip never removes measurable mass.
     h_new = np.maximum(h_new, 0.0)
+    # F_h[0], F_h[-1]: mass fluxes through the left and right boundaries (outflow bookkeeping)
     return h_new, hu_new, F_h[0], F_h[-1]
 
 
@@ -347,22 +403,35 @@ def apply_sources(h, hu, dt, sin_c, cos_c, mu, xi):
     """
     # Dry-front guard: sources act only on wet cells; dry cells keep hu = 0.
     wet = h >= H_MIN
+    # work in velocity: h does not change in this substep, so updating u updates hu = h u
     u = velocity(h, hu)
 
-    # 1. gravity component along the bed: + g sin(theta)
+    # 1. gravity component along the bed, explicit:
+    #    u* = u + dt g sin(theta)
     u = u + dt * G * sin_c
 
-    # 2. Coulomb friction mu g cos(theta), as a projection toward u = 0.
-    # Stopping rule: if |u| <= dt mu g cos(theta) the cell stops (or stays) at rest exactly.
+    # 2. Coulomb friction mu g cos(theta), as a projection toward u = 0:
+    #    u** = sgn(u*) max(|u*| - dt mu g cos(theta), 0)
+    # Stopping rule: if |u*| <= dt mu g cos(theta) the cell stops (or stays) at rest
+    # exactly. max(..., 0) means friction can bring u to 0 but never past it, so there is
+    # no sign chatter around u = 0. mu g cos(theta) is the friction per unit mass, from
+    # tau_b/rho = mu g h cos(theta) divided by h.
     u = np.sign(u) * np.maximum(np.abs(u) - dt * mu * G * cos_c, 0.0)
 
-    # 3. Voellmy drag g u|u| / (xi h), backward Euler. h_safe avoids 1/0 in dry cells
-    # (their result is discarded below).
+    # 3. Voellmy drag g u|u| / (xi h), backward Euler (implicit in u):
+    #    u + k u|u| = u**,   k = dt g / (xi h)
+    # h_safe avoids 1/0 in dry cells (their result is discarded below). xi = inf gives
+    # k = 0, so the drag vanishes and the model is pure Coulomb with no separate branch.
     h_safe = np.where(wet, h, 1.0)
     k = dt * G / (xi * h_safe)
+    # Exact root of the quadratic k|u|^2 + |u| - |u**| = 0, written in rationalized form:
+    #    |u| = 2|u**| / (1 + sqrt(1 + 4 k |u**|))
+    # (the textbook form (-1 + sqrt(1 + 4k|u**|)) / (2k) divides by k = 0 when xi = inf).
+    # The sign is copied from u**, so drag slows the flow but can never reverse it, however
+    # large k gets as h -> 0.
     u = np.sign(u) * 2.0 * np.abs(u) / (1.0 + np.sqrt(1.0 + 4.0 * k * np.abs(u)))
 
-    # back to the conserved variable; dry cells carry no momentum
+    # back to the conserved variable: hu = h u; dry cells carry no momentum
     return np.where(wet, h * u, 0.0)
 
 
@@ -382,7 +451,9 @@ def step(h, hu, dt, dx, bed, mu, xi, bc):
     Known weakness: first order in time overall (splitting), and first order in space
         wherever the limiter falls back to Rusanov.
     """
+    # 1. hyperbolic part (fluxes): U* = U^n - dt/dx (F[i+1/2] - F[i-1/2])
     h, hu, flux_left, flux_right = hyperbolic_update(h, hu, dt, dx, bed["cos_f"], bc)
+    # 2. sources over the same dt, starting from U*: U^{n+1} = S_dt(U*); changes hu only
     hu = apply_sources(h, hu, dt, bed["sin_c"], bed["cos_c"], mu, xi)
     return h, hu, flux_left, flux_right
 
@@ -391,12 +462,18 @@ def run_until(h, hu, t, t_end, dx, bed, mu, xi, bc):
     """
     Integrate from time t to exactly t_end.
 
+    Equation: U_t + F(U)_x = S(U), integrated over [t, t_end].
     Discretization: repeat dt = min(cfl_dt, t_end - t); step(...).
     Why: verification compares against exact solutions at a fixed time, so the last step
         is shortened to land on t_end exactly (shortening never violates the CFL limit).
+        The outflow is accumulated so mass can be checked on open domains too:
+        mass(t_end) + outflow = mass(t).
     Units and shapes: as in `step`; t, t_end (s). Returns (h, hu, t_end, mass that left
         through the left boundary, mass that left through the right boundary), the
         masses being per unit width (m^2).
+    Known weakness: the number of steps is not capped, so a very fast or very deep state
+        means many small steps. The app's own time loop (runout.run_runout) caps the
+        simulated time instead.
     """
     out_left = 0.0
     out_right = 0.0
@@ -415,8 +492,17 @@ def uniform_bed(n_cells, theta):
     """
     Bed geometry for a constant slope theta (rad): cell and interface trig values.
 
-    Units and shapes: returns dict with "cos_c", "sin_c" (N,) and "cos_f" (N+1,).
+    Equation: none (geometry). theta enters the PDE through cos(theta) in the pressure
+        term and the friction, and sin(theta) in the gravity term.
+    Discretization: the same cos(theta) and sin(theta) at every cell centre and interface.
+    Why: the verification cases run on a constant slope (theta = 0 for the dam breaks,
+        a uniform incline for the Voellmy and sloping-Stoker tests). The app's two-reach
+        bed is built in runout.py with the same dictionary layout.
+    Units and shapes: n_cells (-), theta (rad); returns dict with "cos_c", "sin_c" (N,)
+        and "cos_f" (N+1,).
+    Known weakness: none for a constant slope; it cannot describe a slope break.
     """
+    # constant slope: identical values at all N cell centres and N+1 interfaces
     return {
         "cos_c": np.full(n_cells, np.cos(theta)),
         "sin_c": np.full(n_cells, np.sin(theta)),
